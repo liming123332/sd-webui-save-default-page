@@ -1,353 +1,348 @@
+"""save-default-page · reForge v2 版
+
+在 txt2img / img2img 顶栏注入三个按钮:
+
+  💾 保存默认 —— 把当前页面参数写成 ui-config.json 的启动默认值
+                (Defaults 页 /value 键), 同时存为命名预设「页面默认」并设为激活。
+  ♻️ 恢复默认 —— 自动备份 config.json / ui-config.json 后, 清空 txt2img 与
+                img2img 的全部 /value 默认值并把激活预设重置为 None,
+                回到出厂默认状态。备份存于扩展目录 backups/<时间戳>/。
+  🔄 卸载模型 —— 卸载主模型 / LoRA / 额外网络并清理 GPU 缓存。
+
+reForge v2 适配点 (对照旧版):
+  - 参数组件直接取 modules_forge/user_presets.py 的 tabs[tab]
+    (bind_script_tab 已完成 字段名→组件 绑定); 旧版依赖的 elem_id 表
+    (txt2img_tools / txt2img_sampling ...) 在 v2 已不存在。
+  - 选项名 shared.opts.forge_preset 已改为 reForge_preset; 旧版散键
+    {arch}_{t2i|i2i}_* 机制被 presets.json 命名预设取代。
+  - v2 启动时不自动套用预设, 持久化默认值仍由 ui-config.json 的
+    Defaults 页 (/value 键) 承担 —— 本扩展直接在服务端写入这些键。
+  - 事件在 on_app_started 接线: UI 构建完成后 tabs 绑定数据才齐全。
+"""
 import gc
 import json
 import os
+import shutil
+import time
+from pathlib import Path
 
 import gradio as gr
 
-from modules import script_callbacks, sd_models, shared, devices
+from modules import script_callbacks, sd_models, shared
 from modules.ui_components import ToolButton
-from modules.ui import save_style_symbol, refresh_symbol
+from modules_forge import user_presets
 
-
-# ponytail: 通用字段 —— (preset 后缀, txt2img elem_id, img2img elem_id)
-# 这些控件被 Forge 标记 _internal_preset_param,不归 ui-config.json 管,
-# 真正默认值在 shared.opts.{arch}_{t2i|i2i}_{suffix}。见 modules_forge/presets.py
-# 与 modules_forge/main_entry.py:on_preset_change 的读取侧。
-_COMMON = [
-    ("sampler",   "txt2img_sampling",   "img2img_sampling"),
-    ("scheduler", "txt2img_scheduler",  "img2img_scheduler"),
-    ("step",      "txt2img_steps",      "img2img_steps"),
-    ("width",     "txt2img_width",      "img2img_width"),
-    ("height",    "txt2img_height",     "img2img_height"),
-    ("cfg",       "txt2img_cfg_scale",  "img2img_cfg_scale"),
-    # Distilled CFG(anima 下显示为 "Shift",复用同一控件/key)
-    ("dcfg",      "txt2img_distilled_cfg_scale", "img2img_distilled_cfg_scale"),
-]
-# ponytail: Hires.fix preset 参数(同样被 _internal_preset_param 标记),仅 txt2img。
-# key = {arch}_t2i_{suffix} —— on_preset_change:303/317/321 读取
-_HIRES = [
-    ("hr_step", "txt2img_hires_steps"),
-    ("hr_cfg",  "txt2img_hr_cfg"),
-    ("hr_dcfg", "txt2img_hr_distilled_cfg"),
-]
-# ponytail: 字段映射自检 —— suffix 必须与 on_preset_change 读取的 key 一致
-assert {s for s, _, _ in _COMMON} == {"sampler", "scheduler", "step", "width", "height", "cfg", "dcfg"}
-assert {f"t2i_{s}" for s, _ in _HIRES} == {"t2i_hr_step", "t2i_hr_cfg", "t2i_hr_dcfg"}
-
-# ponytail: Hires VAE/TE 是 multiselect,清空([])时 ui_apply 会跳过(ui_loadsave.py:196 的 new_value==[]),
-# 仅 txt2img 有,需插件直接补写 ui-config.json。elem_id 来自 ui.py:287。
-_HR_VAE_ELEM = "hr_vae_te"
-_HR_VAE_KEY = "txt2img/Hires VAE / Text Encoder/value"
-_T2I_ELEMS = tuple(c[1] for c in _COMMON) + tuple(h[1] for h in _HIRES) + (_HR_VAE_ELEM,)
-_I2I_ELEMS = tuple(c[2] for c in _COMMON)
-assert _HR_VAE_ELEM in _T2I_ELEMS, "hr_vae_te 未在 t2i inputs,清空补写不会触发"
-# tab -> (tools elem_id, 目标 elem_ids, preset 后缀)
-_TABS = {
-    "txt2img": ("txt2img_tools", _T2I_ELEMS, "t2i"),
-    "img2img": ("img2img_tools", _I2I_ELEMS, "i2i"),
+EXT_DIR = Path(__file__).resolve().parent.parent
+BACKUP_ROOT = (EXT_DIR / "backups").resolve()
+PRESET_NAME = "页面默认"          # 每次保存覆盖同名预设, 并设为激活
+SAVE_SYMBOL = "💾"
+RESTORE_SYMBOL = "♻️"
+UNLOAD_SYMBOL = "🔄"
+SKIP_FIELDS = {"prompt", "negative_prompt"}   # 提示词不作为默认值保存
+# tab -> v2 顶栏容器 elem_id (modules/ui_toprow.py: f"{id_part}_toprow")
+TABS = {
+    "txt2img": "txt2img_toprow",
+    "img2img": "img2img_toprow",
 }
 
-_buttons = {}   # tab -> (save_btn, out_html)
-_comps = {}     # elem_id -> gradio component
-_bound = set()  # 已绑定 click 的 tab
+_buttons = {}   # tab -> {"save": btn, "restore": btn, "unload": btn, "out": html}
 
 
-# 触发 Forge 自带 ui_defaults_apply,把所有普通参数(hr_upscaler/denoising/... 等)写进 ui-config.json,
-# 再 reload UI 让 ui-config 与 preset 都生效。去掉了无效的 ui_defaults_save 和会与 fn 竞争 config.json 的 settings_submit。
-_APPLY_JS = """
+# ---------------------------------------------------------------------------
+# 路径安全: 读写前就地 resolve + 显式拒绝 .. 穿越; 配置写入限两个已知 json
+# ---------------------------------------------------------------------------
+
+def _no_traversal(path):
+    """resolve 并显式拒绝 .. 穿越; 返回规范化路径。"""
+    safe = Path(path).resolve()
+    if ".." in safe.parts or ".." in str(safe):
+        raise ValueError(f"blocked path traversal: {path!r}")
+    return safe
+
+
+def _ui_config_path():
+    raw = getattr(getattr(shared, "cmd_opts", None), "ui_config_file", None)
+    if not raw:
+        raise ValueError("ui_config_file is not configured")
+    return _no_traversal(raw)
+
+
+def _config_json_path():
+    raw = getattr(shared, "config_filename", None)
+    if not raw:
+        raise ValueError("config_filename is not configured")
+    return _no_traversal(raw)
+
+
+# ---------------------------------------------------------------------------
+# 💾 保存默认
+# ---------------------------------------------------------------------------
+
+def _make_save_fn(tab):
+    def _save(*values):
+        tab_comps = user_presets.tabs.get(tab, {})
+        fields = [f for f, comp in tab_comps.items()
+                  if comp is not None and f not in SKIP_FIELDS]
+        if len(values) != len(fields):
+            return f"⚠️ 组件数量不匹配 ({len(values)} vs {len(fields)}), 请重载 UI 后重试"
+
+        payload = dict(zip(fields, values))
+        # capture_from_ui 负责规范化: 剪除模型字段、未开启 Hires 时的 Hires 字段、
+        # 等于模型默认值的 shift/ztsnr/mu 等, 得到干净的预设体。
+        normalized = user_presets.capture_from_ui(payload, include_models=False)
+        try:
+            user_presets.upsert_preset(PRESET_NAME, normalized)
+            user_presets._persist_active_preset(PRESET_NAME, save_config=True)
+        except Exception as e:
+            return f"❌ 预设写入失败: {e}"
+
+        comps = [tab_comps[f] for f in fields]
+        changed = _write_defaults(tab, fields, comps, values)
+        print(f"[save-defaults] {tab}: preset '{PRESET_NAME}' saved "
+              f"({len(normalized)} fields), ui-config defaults updated ({changed} keys)")
+        return (f"✅ 已保存为默认值并写入预设「{PRESET_NAME}」"
+                f"（{len(normalized)} 项参数, ui-config {changed} 键）, 重载 UI 后生效")
+    return _save
+
+
+def _write_defaults(tab, fields, comps, values):
+    """把当前值写成 ui-config.json 的 {tab}/{label}/value 默认值。
+
+    键名与 modules/ui_loadsave.py 的 f"{parent}/{label}" 约定一致,
+    直接服务端写入, 不再依赖旧版 JS 点击 ui_defaults_apply 的绕路。
+    """
+    ui_path = _ui_config_path()
+    data = _load_json(ui_path)
+    changed = 0
+    for field, comp, value in zip(fields, comps, values):
+        label = getattr(comp, "label", None)
+        if not label or ".." in str(label):
+            continue
+        key = tab + "/" + label + "/value"
+        if data.get(key) != value:
+            data[key] = value
+            changed += 1
+    if changed:
+        ui_path.write_text(json.dumps(data, indent=4, ensure_ascii=False), encoding="utf8")
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# ♻️ 恢复默认 (新增功能)
+# ---------------------------------------------------------------------------
+
+def _backup_configs():
+    """把 config.json / ui-config.json 复制到 backups/<时间戳>/, 返回 (时间戳, 已备份名)。"""
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    if not stamp or ".." in stamp or "/" in stamp or "\\" in stamp:
+        raise ValueError(f"blocked invalid backup stamp: {stamp!r}")
+    backup_root = _no_traversal(BACKUP_ROOT)
+    backup_dir = _no_traversal(backup_root / stamp)
+    if backup_root not in backup_dir.parents:
+        raise ValueError(f"backup dir escaped root: {backup_dir}")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    backed_up = []
+    for label, getter in (("config.json", _config_json_path), ("ui-config.json", _ui_config_path)):
+        try:
+            src = getter()
+        except ValueError:
+            continue
+        dst = _no_traversal(backup_dir / src.name)
+        if backup_dir not in dst.parents:
+            raise ValueError(f"backup target escaped dir: {dst}")
+        shutil.copyfile(src, dst)
+        backed_up.append(label)
+    return stamp, backed_up
+
+
+def _restore_defaults():
+    """回到出厂默认: 清空 txt2img/img2img 全部 /value 默认键 + 激活预设置 None。
+
+    会把当前 config.json / ui-config.json 备份到扩展目录 backups/<时间戳>/,
+    恢复错了可以从备份手工还原。
+    """
+    stamp, backed_up = _backup_configs()
+
+    # 1. ui-config: 清空两个页签的全部默认值键 (缺失键 = 组件出厂默认)
+    removed = 0
+    ui_path = _ui_config_path()
+    data = _load_json(ui_path)
+    for key in [k for k in data
+                if k.startswith(("txt2img/", "img2img/")) and k.endswith("/value")]:
+        del data[key]
+        removed += 1
+    if removed:
+        ui_path.write_text(json.dumps(data, indent=4, ensure_ascii=False), encoding="utf8")
+
+    # 2. 激活预设重置为 None (预设「页面默认」本身保留, 需要可随时再选)
+    try:
+        user_presets._persist_active_preset(user_presets.NONE_CHOICE, save_config=True)
+        preset_note = "激活预设已重置为 None"
+    except Exception as e:
+        preset_note = f"激活预设重置失败: {e}"
+
+    print(f"[save-defaults] restore: ui-config -{removed} keys, preset->None, "
+          f"backup at backups/{stamp}")
+    return (f"♻️ 已恢复出厂默认（清空 {removed} 项默认值, {preset_note}）。\n"
+            f"原配置已备份: backups/{stamp}/（{', '.join(backed_up) or '无'}）, 重载 UI 后生效")
+
+
+# ---------------------------------------------------------------------------
+# 🔄 卸载模型
+# ---------------------------------------------------------------------------
+
+def _unload_models():
+    try:
+        print("🔄 开始安全卸载模型...")
+        items = []
+
+        # 1. 主模型
+        try:
+            model = getattr(shared, "sd_model", None)
+            if model is not None:
+                info = getattr(model, "sd_checkpoint_info", None)
+                current = getattr(info, "title", None) or getattr(model, "filename", None) or "当前主模型"
+                sd_models.unload_model_weights()
+                items.append(f"🎨 主模型: {current}")
+            else:
+                items.append("ℹ️ 没有已加载的主模型")
+        except Exception as e:
+            items.append(f"⚠️ 主模型卸载失败: {e}")
+
+        # 2. 多模型缓存列表
+        try:
+            loaded = getattr(sd_models.model_data, "loaded_sd_models", None)
+            if loaded:
+                items.append(f"📋 模型缓存 ({len(loaded)} 个)")
+                del loaded[:]
+        except Exception:
+            pass
+
+        # 3. LoRA 与额外网络
+        try:
+            import networks
+            lora_n = len(getattr(networks, "loaded_networks", []) or [])
+            if lora_n:
+                items.append(f"🌟 LoRA ({lora_n} 个)")
+            for attr in ("loaded_networks", "networks_in_memory", "loaded_bundle_embeddings"):
+                container = getattr(networks, attr, None)
+                if container is not None:
+                    container.clear()
+        except ImportError:
+            pass
+        except Exception:
+            pass
+
+        try:
+            from modules import extra_networks
+
+            class _Dummy:
+                pass
+
+            for name, net in list(extra_networks.extra_network_registry.items()):
+                try:
+                    net.deactivate(_Dummy())
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # 4. GPU 缓存 + GC
+        try:
+            import torch
+            if torch.cuda.is_available():
+                before = torch.cuda.memory_allocated() / (1024 ** 2)
+                torch.cuda.empty_cache()
+                torch.cuda.synchronize()
+                freed = before - torch.cuda.memory_allocated() / (1024 ** 2)
+                if freed > 1:
+                    items.append(f"💾 GPU 缓存 (释放 {freed:.1f} MB)")
+        except Exception:
+            pass
+        gc.collect()
+
+        if not items:
+            return "ℹ️ 没有发现需要卸载的内容"
+        detail = "\n".join(f"  ✅ {i}" for i in items)
+        result = f"🎯 模型卸载完成！\n{detail}"
+        print(result)
+        return result
+    except Exception as e:
+        msg = f"❌ 卸载模型时出错: {e}"
+        print(msg)
+        return msg
+
+
+# ---------------------------------------------------------------------------
+# UI 注入与事件接线
+# ---------------------------------------------------------------------------
+
+_RELOAD_JS = """
 function(){
     const app = gradioApp();
-    const clickTabByText = (container, text) => {
-        if(!container) return false;
-        const tabs = container.querySelectorAll('[role=tab]');
-        for (const t of tabs){ if((t.innerText||'').trim()===text){ t.click(); return true; } }
-        return false;
-    };
     const clickById = (id) => { const el = app.getElementById(id); if(el){ el.click(); return true; } return false; };
-    const reload = () => {
-        if(clickById('settings_restart_gradio') || clickById('settings_reload_ui')) return;
-        const btns = app.querySelectorAll('[role=button],button');
-        for(const b of btns){ const t=(b.innerText||'').trim(); if(['Reload UI','重载UI'].includes(t)){ b.click(); return; } }
-    };
-    clickTabByText(app.querySelector('#tabs'), 'Settings');
-    setTimeout(()=>{
-        clickTabByText(app.querySelector('#settings'), 'Defaults');
-        setTimeout(()=>{
-            clickById('ui_defaults_apply');          // 写 ui-config.json(所有普通参数,含 hires 的 hr_upscaler/denoising 等)
-            setTimeout(reload, 800);                 // 等 ui_defaults_apply 后端 + fn 写 preset 都完成
-        }, 200);
-    }, 200);
+    if (clickById('settings_reload_ui') || clickById('settings_restart_gradio')) return;
+    const btns = app.querySelectorAll('[role=button],button');
+    for (const b of btns){
+        const t = (b.innerText || '').trim();
+        if (t === 'Reload UI' || t === '重载UI'){ b.click(); return; }
+    }
 }
 """
 
 
-def _clear_lora_networks():
-    """清理 LoRA 网络"""
-    try:
-        # 尝试访问 LoRA 扩展的 loaded_networks
-        from modules import extra_networks
-
-        # 创建空的处理对象来触发所有额外网络的 deactivate
-        class DummyProcessing:
-            pass
-
-        p = DummyProcessing()
-
-        # 清理所有额外网络
-        extra_networks.deactivate(p, {})
-
-        # 清理 LoRA 特定的网络
-        try:
-            import networks
-            if hasattr(networks, 'loaded_networks'):
-                networks.loaded_networks.clear()
-            if hasattr(networks, 'networks_in_memory'):
-                networks.networks_in_memory.clear()
-            if hasattr(networks, 'loaded_bundle_embeddings'):
-                networks.loaded_bundle_embeddings.clear()
-        except ImportError:
-            pass
-
-        print("✅ LoRA 网络已清理")
-
-    except Exception as e:
-        print(f"⚠️ 清理 LoRA 网络时出现警告: {str(e)}")
-
-
-def _clear_extra_networks():
-    """清理所有额外网络（包括 LoRA, hypernetworks 等）"""
-    try:
-        from modules import extra_networks
-
-        # 重置额外网络注册表
-        extra_networks.initialize()
-
-        # 清理所有已加载的额外网络
-        class DummyProcessing:
-            pass
-
-        p = DummyProcessing()
-
-        # 调用 deactivate 清理所有网络
-        for name, extra_network in extra_networks.extra_network_registry.items():
-            try:
-                extra_network.deactivate(p)
-            except Exception as e:
-                print(f"⚠️ 清理额外网络 {name} 时出现警告: {str(e)}")
-
-        print("✅ 额外网络已清理")
-
-    except Exception as e:
-        print(f"⚠️ 清理额外网络时出现警告: {str(e)}")
-
-
-def unload_models_from_memory():
-    """
-    安全地卸载所有模型并重置状态，避免破坏系统模块
-    Safely unload all models and reset state without breaking system modules
-    """
-    try:
-        print("🔄 开始安全卸载模型...")
-        unloaded_items = []
-
-        # 1. 卸载当前主模型权重到 CPU
-        current_model = None
-        try:
-            if hasattr(shared, 'sd_model') and shared.sd_model is not None:
-                if hasattr(shared.sd_model, 'sd_checkpoint_info'):
-                    current_model = shared.sd_model.sd_checkpoint_info.title
-                elif hasattr(shared.sd_model, 'filename'):
-                    current_model = shared.sd_model.filename
-                else:
-                    current_model = "当前主模型"
-
-                result_msg = sd_models.unload_model_weights()
-                unloaded_items.append(f"🎨 主模型: {current_model}")
-            else:
-                result_msg = "没有加载的主模型"
-        except Exception as e:
-            result_msg = f"卸载主模型时出错: {str(e)}"
-
-        # 2. 清理 model_data 状态
-        try:
-            if hasattr(sd_models, 'model_data'):
-                if hasattr(sd_models.model_data, 'loaded_sd_models') and sd_models.model_data.loaded_sd_models:
-                    model_count = len(sd_models.model_data.loaded_sd_models)
-                    sd_models.model_data.loaded_sd_models = []
-                    unloaded_items.append(f"📋 已加载模型列表 ({model_count} 个)")
-
-                sd_models.model_data.was_loaded_at_least_once = False
-        except Exception:
-            pass
-
-        # 3. 清理 LoRA 和额外网络
-        lora_count = 0
-        try:
-            import networks
-            if hasattr(networks, 'loaded_networks'):
-                lora_count = len(networks.loaded_networks)
-                networks.loaded_networks.clear()
-                networks.networks_in_memory.clear()
-                networks.loaded_bundle_embeddings.clear()
-                if lora_count > 0:
-                    unloaded_items.append(f"🌟 LoRA 模型 ({lora_count} 个)")
-
-            # 清理其他额外网络
-            from modules import extra_networks
-            class DummyProcessing:
-                pass
-            extra_networks.deactivate(DummyProcessing(), {})
-            unloaded_items.append("🔗 其他额外网络")
-        except ImportError:
-            pass
-        except Exception:
-            pass
-
-        # 4. 清理 VAE 模型
-        try:
-            vae_name = "未知 VAE"
-            if hasattr(shared, 'sd_vae') and shared.sd_vae is not None:
-                if hasattr(shared.sd_vae, 'filename'):
-                    vae_name = shared.sd_vae.filename
-                elif hasattr(shared.sd_vae, 'name'):
-                    vae_name = shared.sd_vae.name
-                shared.sd_vae = None
-                unloaded_items.append(f"🎭 VAE 模型: {vae_name}")
-        except Exception:
-            pass
-
-        # 5. 清理 Textual Inversion 嵌入
-        embedding_count = 0
-        try:
-            if hasattr(shared, 'sd_embedding_db'):
-                if hasattr(shared.sd_embedding_db, 'word_embeddings'):
-                    embedding_count = len(shared.sd_embedding_db.word_embeddings)
-                    shared.sd_embedding_db.word_embeddings.clear()
-                if hasattr(shared.sd_embedding_db, 'loaded_embeddings'):
-                    if embedding_count == 0:
-                        embedding_count = len(shared.sd_embedding_db.loaded_embeddings)
-                    shared.sd_embedding_db.loaded_embeddings.clear()
-                if embedding_count > 0:
-                    unloaded_items.append(f"📝 文本嵌入 ({embedding_count} 个)")
-        except Exception:
-            pass
-
-        # 6. 清理 GPU 缓存
-        try:
-            import torch
-            if torch.cuda.is_available():
-                memory_before = torch.cuda.memory_allocated() / (1024**2)  # MB
-                torch.cuda.empty_cache()
-                torch.cuda.synchronize()
-                memory_after = torch.cuda.memory_allocated() / (1024**2)  # MB
-                freed_memory = memory_before - memory_after
-                if freed_memory > 1:  # 只显示有意义的内存释放
-                    unloaded_items.append(f"💾 GPU 缓存 (释放 {freed_memory:.1f} MB)")
-        except Exception:
-            pass
-
-        # 7. 垃圾回收
-        try:
-            gc.collect()
-            unloaded_items.append("🧹 系统垃圾回收")
-        except Exception:
-            pass
-
-        # 构建详细结果
-        if unloaded_items:
-            details = "\n".join(f"  ✅ {item}" for item in unloaded_items)
-            result = f"🎯 模型卸载完成！\n{details}\n\n📊 主模型状态: {result_msg}"
-        else:
-            result = "ℹ️ 没有发现需要卸载的模型"
-
-        print(result)
-        return result
-
-    except Exception as e:
-        error_msg = f"❌ 卸载模型时出错: {str(e)}"
-        print(error_msg)
-        return error_msg
-
-
-def _patch_ui_config(key, value):
-    """直接改 ui-config.json 单个 key,绕过 ui_apply 对空列表的跳过(ui_loadsave.py:196)。"""
-    try:
-        path = shared.cmd_opts.ui_config_file
-        data = {}
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf8") as f:
-                data = json.load(f)
-        if data.get(key) != value:
-            data[key] = value
-            with open(path, "w", encoding="utf8") as f:
-                json.dump(data, f, indent=4, ensure_ascii=False)
-            print(f"[save-defaults] patched ui-config: {key} = {value}")
-    except Exception as e:
-        print(f"[save-defaults] patch ui-config failed: {e}")
-
-
-def _save(p, *values):
-    """把当前页面的 preset 参数写入当前架构并持久化到 config.json。
-    普通参数(hr_upscaler/denoising 等)由 .then 触发的 ui_defaults_apply 写 ui-config.json。
-    reload 后两者都由各自机制套用。"""
-    arch = shared.opts.forge_preset
-    print(f"[save-defaults] _save tab={p} arch={arch} vals={values}")
-    n = len(_COMMON)
-    for (suffix, _, _), v in zip(_COMMON, values[:n]):
-        shared.opts.set(f"{arch}_{p}_{suffix}", v)
-    if p == "t2i":
-        # Hires. fix 仅 txt2img
-        for (suffix, _), v in zip(_HIRES, values[n:n + len(_HIRES)]):
-            shared.opts.set(f"{arch}_t2i_{suffix}", v)
-        # ponytail: Hires VAE/TE 清空([])时 ui_apply 会跳过空列表,这里先补写,
-        # 让随后 ui_defaults_apply 读到 new==old([]) 即保持 [] 而不再回弹
-        hr_vae = values[n + len(_HIRES)]
-        if hr_vae == []:
-            _patch_ui_config(_HR_VAE_KEY, [])
-    shared.opts.save(shared.config_filename)
-    print(f"[save-defaults] _save done, wrote config.json")
-    tab = "txt2img" if p == "t2i" else "img2img"
-    return f"✅ 已保存为 {arch.upper()} 架构默认值（{tab}），重载 UI 后生效"
-
-
-def _maybe_bind(tab):
-    # ponytail: tools(toprow)先于目标组件创建,所以 click 必须延迟到这里绑
-    if tab in _bound or tab not in _buttons:
-        return
-    _, elems, p = _TABS[tab]
-    if not all(e in _comps for e in elems):
-        return
-    _bound.add(tab)
-    btn, out = _buttons[tab]
-    comps = [_comps[e] for e in elems]
-    print(f"[save-defaults] bind {tab} ({len(comps)} inputs): {[getattr(c,'elem_id',None) for c in comps]}")
-    # ponytail: fn 写 preset 单独一个 click(无 _js,避免 _js 切 Settings tab 干扰 inputs 收集);
-    # 成功后 .then 触发 ui_defaults_apply 写普通参数 + reload —— reload 一定在 preset 写入之后
-    btn.click(fn=lambda *a, p=p: _save(p, *a), inputs=comps, outputs=[out]).then(fn=lambda: None, _js=_APPLY_JS)
-
-
-def _inject_buttons(component, tab):
+def _inject(component, tab):
     with component:
-        btn = ToolButton(value=save_style_symbol,
-                         elem_id=f"{tab}_save_defaults_ext",
-                         tooltip="保存当前页面参数为默认")
-        unload_btn = ToolButton(value=refresh_symbol,
-                                elem_id=f"{tab}_unload_models_ext",
-                                tooltip="从缓存和内存中卸载所有模型")
-        out = gr.HTML("", elem_id=f"{tab}_save_defaults_ext_out")
-    unload_btn.click(fn=unload_models_from_memory, inputs=[], outputs=[])
-    _buttons[tab] = (btn, out)
+        with gr.Row(elem_classes=["sdsp-defaults-buttons"], variant="compact", equal_height=False):
+            save_btn = ToolButton(value=SAVE_SYMBOL, elem_id=f"{tab}_sdsp_save",
+                                  tooltip="把当前页面参数保存为默认值")
+            restore_btn = ToolButton(value=RESTORE_SYMBOL, elem_id=f"{tab}_sdsp_restore",
+                                     tooltip="恢复出厂默认值（自动备份当前配置）")
+            unload_btn = ToolButton(value=UNLOAD_SYMBOL, elem_id=f"{tab}_sdsp_unload",
+                                    tooltip="从缓存和内存中卸载所有模型")
+            out = gr.HTML("", elem_id=f"{tab}_sdsp_out")
+    _buttons[tab] = {"save": save_btn, "restore": restore_btn,
+                     "unload": unload_btn, "out": out}
 
 
 def _after_component(component, **kwargs):
     eid = getattr(component, "elem_id", None)
+    for tab, anchor in TABS.items():
+        if eid == anchor:
+            _inject(component, tab)
 
-    for tab, (tools_id, elems, _) in _TABS.items():
-        if eid == tools_id:
-            _inject_buttons(component, tab)
-        if eid in elems:
-            _comps[eid] = component
-            _maybe_bind(tab)
+
+def _wire(demo, *args, **kwargs):
+    """UI 构建完成后接线: 此时 user_presets.tabs 已由 bind_script_tab 填好。
+
+    on_app_started 回调会传入 (demo, app), 这里用 *args 兼容两种签名。
+    """
+    _wired.clear()
+    for tab, anchor in TABS.items():
+        btns = _buttons.get(tab)
+        tab_comps = user_presets.tabs.get(tab)
+        if not btns or not tab_comps or tab in _wired:
+            continue
+        fields = [f for f, comp in tab_comps.items()
+                  if comp is not None and f not in SKIP_FIELDS]
+        if not fields:
+            continue
+        _wired.add(tab)
+
+        comps = [tab_comps[f] for f in fields]
+        btns["save"].click(
+            fn=_make_save_fn(tab),
+            inputs=comps,
+            outputs=[btns["out"]],
+            show_progress="hidden",
+        ).then(fn=None, _js=_RELOAD_JS, show_progress="hidden")
+
+        btns["restore"].click(fn=_restore_defaults, inputs=[], outputs=[btns["out"]]) \
+            .then(fn=None, _js=_RELOAD_JS, show_progress="hidden")
+        btns["unload"].click(fn=_unload_models, inputs=[], outputs=[btns["out"]])
+        print(f"[save-defaults] wired {tab}: {len(fields)} fields")
 
 
 script_callbacks.on_after_component(_after_component, name="save-defaults-button-inject")
+script_callbacks.on_app_started(_wire, name="save-defaults-button-wire")
