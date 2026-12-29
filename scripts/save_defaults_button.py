@@ -46,6 +46,7 @@ TABS = {
 }
 
 _buttons = {}   # tab -> {"save": btn, "restore": btn, "unload": btn, "out": html}
+_wired = set()  # 本次 demo 构建已完成接线的 tab
 
 
 # ---------------------------------------------------------------------------
